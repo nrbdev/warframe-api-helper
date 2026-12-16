@@ -185,7 +185,7 @@ int main() {
     UniquePtr<JsonNode> jr;
     Optional<soup::HttpResponse> res;
     
-    hr = HttpRequest("mobile.warframe.com", request_path);
+    hr = HttpRequest("api.warframe.com", request_path);
     res = hr.execute();
     SOUP_IF_UNLIKELY (!res) {
         std::cout << "Request to Warframe server failed." << std::endl;

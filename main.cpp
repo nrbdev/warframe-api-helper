@@ -16,7 +16,6 @@ using namespace soup;
 
 constexpr size_t look_back_size = 4096;
 constexpr size_t look_ahead_size = 4096;
-const std::string pause_message = "Press Enter to continue...";
 
 static const uint8_t key[16] = { 76, 69, 79, 45, 65, 76, 69, 67, 9, 69, 79, 45, 65, 76, 69, 67 };
 static const uint8_t iv[16] = { 49, 50, 70, 71, 66, 51, 54, 45, 76, 69, 51, 45, 113, 61, 57, 0 };
@@ -141,20 +140,23 @@ static void legacyAuthzScan(const ProcessHandle& mod, std::string& authz) {
     }
 }
 
+void pauseConsole() {
+    std::cout << "Press Enter to continue..." << std::endl;
+    std::cin.get();
+}
+
 int main() {
     auto proc = Process::get("Warframe.x64.exe");
     if (!proc) {
         std::cout << "Warframe process not found" << std::endl;
-        std::cout << pause_message << std::endl;
-        std::cin.get();
+        pauseConsole();
         return 1;
     }
 
     auto mod = proc->open();
     SOUP_IF_UNLIKELY (!mod) {
         std::cout << "Failed to open process." << std::endl;
-        std::cout << pause_message << std::endl;
-        std::cin.get();
+        pauseConsole();
         return 2;
     }
 
@@ -168,8 +170,7 @@ int main() {
 
     SOUP_IF_UNLIKELY (authz.empty()) {
         std::cout << "Failed to find authz." << std::endl;
-        std::cout << pause_message << std::endl;
-        std::cin.get();
+        pauseConsole();
         return 3;
     }
 
@@ -177,7 +178,6 @@ int main() {
 
     std::cout << "Downloading inventory..." << std::endl;
     const std::string request_path = "/api/inventory.php" + authz;
-
     
     bool try_openwf_api = false;
     std::string inventory;
@@ -209,8 +209,7 @@ int main() {
 
         SOUP_IF_UNLIKELY (!res) {
             std::cout << "Request to OpenWF server failed." << std::endl;
-            std::cout << pause_message << std::endl;
-            std::cin.get();
+            pauseConsole();
             return 5;
         }
 
@@ -218,8 +217,7 @@ int main() {
         auto owf_jr = json::decode(inventory);
         SOUP_IF_UNLIKELY (!owf_jr) {
             std::cout << "Received an invalid response from OpenWF server." << std::endl;
-            std::cout << pause_message << std::endl;
-            std::cin.get();
+            pauseConsole();
             return 6;
         } else {
             jr = std::move(owf_jr);
@@ -239,7 +237,6 @@ int main() {
     string::toFile("lastData.dat", inventory);
 
     std::cout << "Saved to inventory.json & lastData.dat in working directory." << std::endl;
-    std::cout << pause_message << std::endl;
-    std::cin.get();
+    pauseConsole();
     return 0;
 }

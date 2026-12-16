@@ -54,7 +54,62 @@ static const uint8_t iv[16] = { 49, 50, 70, 71, 66, 51, 54, 45, 76, 69, 51, 45, 
     return "";
 }
 
-[[nodiscard]] static std::string legacyAuthzScan(const ProcessHandle& mod) {
+static void newAuthzScan(const ProcessHandle& mod, std::string& authz) {
+    authz.clear();
+
+    const std::string build_label_key = "\"BuildLabel\":";
+    const std::string nonce_key = "\"Nonce\"";
+    const std::string id_key = "\"id\"";
+
+    for (const auto& ai : mod.getAllocations()) {
+        if (ai.range.size == 0) {
+            continue;
+        }
+
+        void* local_alloc = soup::malloc(ai.range.size);
+        const size_t bytes_read = mod.externalRead(ai.range.base, local_alloc, ai.range.size);
+        if (bytes_read == 0) {
+            soup::free(local_alloc);
+            continue;
+        }
+
+        const std::string data(static_cast<const char*>(local_alloc), bytes_read);
+        if (data.find(build_label_key) == std::string::npos) {
+            soup::free(local_alloc);
+            continue;
+        }
+
+        size_t search_pos = 0;
+        while (true) {
+            const size_t offset = data.find(nonce_key, search_pos);
+            if (offset == std::string::npos) {
+                break;
+            }
+
+            const size_t region_start = (offset > look_back_size) ? (offset - look_back_size) : 0;
+            const size_t region_end = (bytes_read - offset > look_ahead_size) ? (offset + look_ahead_size) : bytes_read;
+            const std::string data_block = data.substr(region_start, region_end - region_start);
+
+            if (data_block.find(build_label_key) != std::string::npos) {
+                const std::string id = get_json_value(data_block, id_key);
+                const std::string nonce = get_json_value(data_block, nonce_key);
+                if (!id.empty() && !nonce.empty()) {
+                    authz = string::join({ "?accountId=", id, "&nonce=", nonce }, "");
+                    soup::free(local_alloc);
+                    return;
+                }
+            }
+
+            search_pos = offset + nonce_key.size();
+        }
+
+        soup::free(local_alloc);
+    }
+}
+
+static void legacyAuthzScan(const ProcessHandle& mod, std::string& authz) {
+    authz.clear();
+
     std::unordered_map<std::string, int> candidates{};
     const auto pattern = Pattern("3F 61 63 63 6F 75 6E 74 49 64 3D"); // ?accountId=
     for (const auto& ai : mod.getAllocations()) {
@@ -67,23 +122,23 @@ static const uint8_t iv[16] = { 49, 50, 70, 71, 66, 51, 54, 45, 76, 69, 51, 45, 
 
             res = res.add(7); // &nonce=
 
-            std::string authz = "?accountId=" + std::string(accountId, 24) + "&nonce=";
+            std::string candidate = "?accountId=" + std::string(accountId, 24) + "&nonce=";
             char c;
             do {
                 c = mod.externalRead<char>(res);
                 res = res.add(1);
-            } while (string::isNumberChar(c) && (authz.push_back(c), true));
+            } while (string::isNumberChar(c) && (candidate.push_back(c), true));
 
-            if (auto e = candidates.find(authz); e != candidates.end()) {
+            if (auto e = candidates.find(candidate); e != candidates.end()) {
                 if (++e->second == 3) {
-                    return authz;
+                    authz = std::move(candidate);
+                    return;
                 }
             } else {
-                candidates.emplace(authz, 1);
+                candidates.emplace(candidate, 1);
             }
         }
     }
-    return {};
 }
 
 int main() {
@@ -103,64 +158,12 @@ int main() {
         return 2;
     }
 
-    const std::string build_label_key = "\"BuildLabel\":";
-    const std::string nonce_key = "\"Nonce\"";
-    const std::string id_key = "\"id\"";
-
     std::string authz;
-    bool found_match = false;
-
-    for (const auto& ai : mod->getAllocations()) {
-        if (found_match) {
-            break;
-        }
-        if (ai.range.size == 0) {
-            continue;
-        }
-
-        void* local_alloc = soup::malloc(ai.range.size);
-        const size_t bytes_read = mod->externalRead(ai.range.base, local_alloc, ai.range.size);
-        if (bytes_read == 0) {
-            soup::free(local_alloc);
-            continue;
-        }
-
-        const std::string data(static_cast<const char*>(local_alloc), bytes_read);
-        if (data.find(build_label_key) == std::string::npos) {
-            soup::free(local_alloc);
-            continue;
-        }
-
-        size_t search_pos = 0;
-        while (!found_match) {
-            const size_t offset = data.find(nonce_key, search_pos);
-            if (offset == std::string::npos) {
-                break;
-            }
-
-            const size_t region_start = (offset > look_back_size) ? (offset - look_back_size) : 0;
-            const size_t region_end = (bytes_read - offset > look_ahead_size) ? (offset + look_ahead_size) : bytes_read;
-            const std::string data_block = data.substr(region_start, region_end - region_start);
-
-            if (data_block.find(build_label_key) != std::string::npos) {
-                const std::string id = get_json_value(data_block, id_key);
-                const std::string nonce = get_json_value(data_block, nonce_key);
-                if (!id.empty() && !nonce.empty()) {
-                    authz = string::join({ "?accountId=", id, "&nonce=", nonce }, "");
-                    found_match = true;
-                    break;
-                }
-            }
-
-            search_pos = offset + nonce_key.size();
-        }
-
-        soup::free(local_alloc);
-    }
+    newAuthzScan(*mod, authz);
 
     SOUP_IF_UNLIKELY (authz.empty()) {
         std::cout << "Failed to get Authz from post U45 scan. Trying legacy scan." << std::endl;
-        authz = legacyAuthzScan(*mod);
+        legacyAuthzScan(*mod, authz);
     }
 
     SOUP_IF_UNLIKELY (authz.empty()) {

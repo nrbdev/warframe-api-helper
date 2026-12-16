@@ -242,6 +242,7 @@ int main() {
 
     SOUP_IF_UNLIKELY (try_openwf_api) {
         std::cout << "Will try OpenWF server." << std::endl;
+        std::cout << "Downloading inventory from OpenWF api..." << std::endl;
         hr = HttpRequest(local_api, inventory_endpoint);
         hr.use_tls = false;
         res = hr.execute();
@@ -262,6 +263,7 @@ int main() {
         
         inventory_jr = std::move(owf_inventory_jr);
 
+        std::cout << "Downloading ship from OpenWF api..." << std::endl;
         hr = HttpRequest(local_api, ship_endpoint);
         hr.use_tls = false;
         res = hr.execute();

@@ -162,7 +162,7 @@ int main() {
     newAuthzScan(*mod, authz);
 
     SOUP_IF_UNLIKELY (authz.empty()) {
-        std::cout << "Failed to get Authz from post U45 scan. Trying legacy scan." << std::endl;
+        std::cout << "Failed to get Authz from new scan. Trying legacy scan." << std::endl;
         legacyAuthzScan(*mod, authz);
     }
 
@@ -176,22 +176,54 @@ int main() {
     std::cout << authz << std::endl;
 
     std::cout << "Downloading inventory..." << std::endl;
-    HttpRequest hr("mobile.warframe.com", "/api/inventory.php" + authz);
-    auto res = hr.execute();
+    const std::string request_path = "/api/inventory.php" + authz;
+
+    
+    bool try_openwf_api = false;
+    std::string inventory;
+    HttpRequest hr;
+    UniquePtr<JsonNode> jr;
+    Optional<soup::HttpResponse> res;
+    
+    hr = HttpRequest("mobile.warframe.com", request_path);
+    res = hr.execute();
     SOUP_IF_UNLIKELY (!res) {
-        std::cout << "Request failed." << std::endl;
-        std::cout << pause_message << std::endl;
-        std::cin.get();
-        return 5;
+        std::cout << "Request to Warframe server failed." << std::endl;
+        try_openwf_api = true;
+    } else {
+        inventory = std::move(res->body);
+        auto wf_jr = json::decode(inventory);
+        SOUP_IF_UNLIKELY (!wf_jr) {
+            std::cout << "Received an invalid response from Warframe server." << std::endl;
+            try_openwf_api = true;
+        } else {
+            jr = std::move(wf_jr);
+        }
     }
 
-    auto inventory = std::move(res->body);
-    auto jr = json::decode(inventory);
-    SOUP_IF_UNLIKELY (!jr) {
-        std::cout << "Received an invalid response." << std::endl;
-        std::cout << pause_message << std::endl;
-        std::cin.get();
-        return 6;
+    SOUP_IF_UNLIKELY (try_openwf_api) {
+        std::cout << "Will try OpenWF server." << std::endl;
+        hr = HttpRequest("localhost", request_path);
+        hr.use_tls = false;
+        res = hr.execute();
+
+        SOUP_IF_UNLIKELY (!res) {
+            std::cout << "Request to OpenWF server failed." << std::endl;
+            std::cout << pause_message << std::endl;
+            std::cin.get();
+            return 5;
+        }
+
+        inventory = std::move(res->body);
+        auto owf_jr = json::decode(inventory);
+        SOUP_IF_UNLIKELY (!owf_jr) {
+            std::cout << "Received an invalid response from OpenWF server." << std::endl;
+            std::cout << pause_message << std::endl;
+            std::cin.get();
+            return 6;
+        } else {
+            jr = std::move(owf_jr);
+        }
     }
 
     string::toFile("inventory.json", jr->encodePretty());

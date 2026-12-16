@@ -1,0 +1,1 @@
+Inspired by [Warframe API Helper](https://github.com/Sainan/warframe-api-helper). Fixed for U45 update that changed how the auth data is stored in memory but will still work when running on older Warframe versions.

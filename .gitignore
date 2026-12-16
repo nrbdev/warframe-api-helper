@@ -1,0 +1,4 @@
+int
+*.exe
+inventory.json
+lastData.dat

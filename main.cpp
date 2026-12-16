@@ -141,8 +141,20 @@ static void legacyAuthzScan(const ProcessHandle& mod, std::string& authz) {
 }
 
 void pauseConsole() {
+    std::cout << std::endl;
     std::cout << "Press Enter to continue..." << std::endl;
     std::cin.get();
+}
+
+bool saveFile(const std::string& file_name, const std::string& data) {
+    try {
+        string::toFile(file_name, data);
+        std::cout << "Saved " << file_name << " to working directory." << std::endl;
+        return true;
+    } catch (const std::exception& e) {
+        std::cerr << "Error: Could not save " << file_name << " " << e.what() << std::endl;
+        return false;
+    }
 }
 
 int main() {
@@ -176,34 +188,61 @@ int main() {
 
     std::cout << authz << std::endl;
 
-    std::cout << "Downloading inventory..." << std::endl;
-    const std::string request_path = "/api/inventory.php" + authz;
+    const std::string wf_api = "api.warframe.com";
+    const std::string local_api = "localhost";
+    const std::string inventory_endpoint = "/api/inventory.php" + authz;
+    const std::string ship_endpoint = "/api/getShip.php" + authz;
     
     bool try_openwf_api = false;
+    bool try_download_ship = true;
     std::string inventory;
+    std::string ship;
     HttpRequest hr;
-    UniquePtr<JsonNode> jr;
+    UniquePtr<JsonNode> inventory_jr;
+    UniquePtr<JsonNode> ship_jr;
     Optional<soup::HttpResponse> res;
     
-    hr = HttpRequest("api.warframe.com", request_path);
+    std::cout << "Downloading inventory..." << std::endl;
+    hr = HttpRequest(wf_api, inventory_endpoint);
     res = hr.execute();
     SOUP_IF_UNLIKELY (!res) {
         std::cout << "Request to Warframe server failed." << std::endl;
         try_openwf_api = true;
+        try_download_ship = false;
     } else {
         inventory = std::move(res->body);
-        auto wf_jr = json::decode(inventory);
-        SOUP_IF_UNLIKELY (!wf_jr) {
+        auto wf_inventory_jr = json::decode(inventory);
+        SOUP_IF_UNLIKELY (!wf_inventory_jr) {
             std::cout << "Received an invalid response from Warframe server." << std::endl;
             try_openwf_api = true;
         } else {
-            jr = std::move(wf_jr);
+            inventory_jr = std::move(wf_inventory_jr);
         }
+        
+        SOUP_IF_LIKELY (try_download_ship && !try_openwf_api) {
+            std::cout << "Downloading ship..." << std::endl;
+            hr = HttpRequest(wf_api, ship_endpoint);
+            res = hr.execute();
+            SOUP_IF_UNLIKELY (!res) {
+                std::cout << "Request to Warframe server failed." << std::endl;
+                try_openwf_api = true;
+            } else {
+                ship = std::move(res->body);
+                auto wf_ship_jr = json::decode(ship);
+                SOUP_IF_UNLIKELY (!wf_ship_jr) {
+                    std::cout << "Received an invalid response from Warframe server." << std::endl;
+                    try_openwf_api = true;
+                } else {
+                    ship_jr = std::move(wf_ship_jr);
+                }
+            }
+        }
+
     }
 
     SOUP_IF_UNLIKELY (try_openwf_api) {
         std::cout << "Will try OpenWF server." << std::endl;
-        hr = HttpRequest("localhost", request_path);
+        hr = HttpRequest(local_api, inventory_endpoint);
         hr.use_tls = false;
         res = hr.execute();
 
@@ -214,18 +253,41 @@ int main() {
         }
 
         inventory = std::move(res->body);
-        auto owf_jr = json::decode(inventory);
-        SOUP_IF_UNLIKELY (!owf_jr) {
+        auto owf_inventory_jr = json::decode(inventory);
+        SOUP_IF_UNLIKELY (!owf_inventory_jr) {
             std::cout << "Received an invalid response from OpenWF server." << std::endl;
             pauseConsole();
             return 6;
-        } else {
-            jr = std::move(owf_jr);
         }
+        
+        inventory_jr = std::move(owf_inventory_jr);
+
+        hr = HttpRequest(local_api, ship_endpoint);
+        hr.use_tls = false;
+        res = hr.execute();
+        SOUP_IF_UNLIKELY (!res) {
+            std::cout << "Request to OpenWF server failed." << std::endl;
+            pauseConsole();
+            return 7;
+        }
+
+        ship = std::move(res->body);
+
+        auto local_ship_jr = json::decode(ship);
+        SOUP_IF_UNLIKELY (!local_ship_jr) {
+            std::cout << "Received an invalid response from OpenWF server." << std::endl;
+            pauseConsole();
+            return 8;
+        }
+        ship_jr = std::move(local_ship_jr);
     }
 
-    string::toFile("inventory.json", jr->encodePretty());
+    std::string inventory_file = "inventory.json";
+    std::string aleca_inventory_file = "lastData.dat";
+    std::string ship_file = "ship.json";
 
+    saveFile(inventory_file, inventory_jr->encodePretty());
+    saveFile(ship_file, ship_jr->encodePretty());
     aes::pkcs7Pad(inventory);
     aes::cbcEncrypt(
         reinterpret_cast<uint8_t*>(inventory.data()),
@@ -234,9 +296,8 @@ int main() {
         16,
         iv
     );
-    string::toFile("lastData.dat", inventory);
 
-    std::cout << "Saved to inventory.json & lastData.dat in working directory." << std::endl;
+    saveFile(aleca_inventory_file, inventory);
     pauseConsole();
     return 0;
 }

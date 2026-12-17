@@ -232,7 +232,11 @@ bool saveFile(const std::string& file_name, const std::string& data) {
 int main() {
     const auto program_start = std::chrono::steady_clock::now();
 
+#if SOUP_WINDOWS
     auto proc = Process::get("Warframe.x64.exe");
+#else if SOUP_LINUX
+    auto proc = Process::get("Warframe.x64.ex");
+#endif
     if (!proc) {
         return pauseAndExit(1, "Warframe process not found");
     }

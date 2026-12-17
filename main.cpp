@@ -233,6 +233,12 @@ int main() {
     const auto program_start = std::chrono::steady_clock::now();
 
     auto proc = Process::get("Warframe.x64.exe");
+
+#if !SOUP_WINDOWS
+    if (!proc) {
+        proc = Process::get("Warframe.x64.ex");
+    }
+#endif
     if (!proc) {
         return pauseAndExit(1, "Warframe process not found");
     }

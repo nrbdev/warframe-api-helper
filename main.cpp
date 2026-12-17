@@ -1,12 +1,17 @@
+#include <algorithm>
+#include <chrono>
 #include <cstdint>
+#include <fstream>
 #include <iostream>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 
 #include "aes.hpp"
 #include "alloc.hpp"
 #include "HttpRequest.hpp"
 #include "json.hpp"
+#include "memGuard.hpp"
 #include "Pattern.hpp"
 #include "Process.hpp"
 #include "ProcessHandle.hpp"
@@ -16,102 +21,124 @@ using namespace soup;
 
 constexpr size_t look_back_size = 4096;
 constexpr size_t look_ahead_size = 4096;
+constexpr size_t max_alloc_scan_size = 256ULL * 1024 * 1024;
 
 static const uint8_t key[16] = { 76, 69, 79, 45, 65, 76, 69, 67, 9, 69, 79, 45, 65, 76, 69, 67 };
 static const uint8_t iv[16] = { 49, 50, 70, 71, 66, 51, 54, 45, 76, 69, 51, 45, 113, 61, 57, 0 };
 
-[[nodiscard]] std::string get_json_value(const std::string& data_block, const std::string& key) {
-    size_t pos = data_block.find(key);
-    if (pos == std::string::npos) {
-        return "";
-    }
+[[nodiscard]] std::string newAuthzScan(const ProcessHandle& mod) {
+    const auto start = std::chrono::steady_clock::now();
 
-    pos = data_block.find(':', pos + key.size());
-    if (pos == std::string::npos) {
-        return "";
-    }
+    constexpr std::string_view build_label_key = "\"BuildLabel\":";
+    constexpr std::string_view nonce_prefix = "\"Nonce\":";
+    constexpr std::string_view id_prefix = "\"id\":\"";
 
-    ++pos;
-    while (pos < data_block.size() && string::isSpace(data_block[pos])) {
-        ++pos;
-    }
-    if (pos >= data_block.size()) {
-        return "";
-    }
-
-    auto node = json::decode(data_block.data() + pos, data_block.size() - pos);
-    if (!node) {
-        return "";
-    }
-
-    if (node->isStr()) {
-        return node->asStr().value;
-    }
-    if (node->isInt()) {
-        return std::to_string(node->asInt().value);
-    }
-    return "";
-}
-
-static void newAuthzScan(const ProcessHandle& mod, std::string& authz) {
-    authz.clear();
-
-    const std::string build_label_key = "\"BuildLabel\":";
-    const std::string nonce_key = "\"Nonce\"";
-    const std::string id_key = "\"id\"";
+    void* local_alloc = nullptr;
+    size_t local_cap = 0;
+    std::string nonce;
 
     for (const auto& ai : mod.getAllocations()) {
-        if (ai.range.size == 0) {
+        if (ai.range.size == 0 || ai.range.size > max_alloc_scan_size || (ai.allowed_access & memGuard::ACC_READ) == 0) {
             continue;
         }
 
-        void* local_alloc = soup::malloc(ai.range.size);
-        const size_t bytes_read = mod.externalRead(ai.range.base, local_alloc, ai.range.size);
-        if (bytes_read == 0) {
-            soup::free(local_alloc);
-            continue;
-        }
-
-        const std::string data(static_cast<const char*>(local_alloc), bytes_read);
-        if (data.find(build_label_key) == std::string::npos) {
-            soup::free(local_alloc);
-            continue;
-        }
-
-        size_t search_pos = 0;
-        while (true) {
-            const size_t offset = data.find(nonce_key, search_pos);
-            if (offset == std::string::npos) {
-                break;
+        if (ai.range.size > local_cap) {
+            if (local_alloc) {
+                soup::free(local_alloc);
+                local_alloc = nullptr;
+                local_cap = 0;
             }
+            local_alloc = soup::malloc(ai.range.size);
+            if (!local_alloc) {
+                continue;
+            }
+            local_cap = ai.range.size;
+        }
 
+        const size_t bytes_read = mod.externalRead(ai.range.base, local_alloc, ai.range.size);
+        if (bytes_read < nonce_prefix.size()) {
+            continue;
+        }
+
+        const std::string_view data(static_cast<const char*>(local_alloc), bytes_read);
+        size_t offset = data.find(nonce_prefix);
+        if (offset == std::string_view::npos) {
+            continue;
+        }
+
+        if (data.find(build_label_key) == std::string_view::npos) {
+            continue;
+        }
+
+        while (offset != std::string_view::npos) {
             const size_t region_start = (offset > look_back_size) ? (offset - look_back_size) : 0;
             const size_t region_end = (bytes_read - offset > look_ahead_size) ? (offset + look_ahead_size) : bytes_read;
-            const std::string data_block = data.substr(region_start, region_end - region_start);
+            const std::string_view data_block = data.substr(region_start, region_end - region_start);
 
-            if (data_block.find(build_label_key) != std::string::npos) {
-                const std::string id = get_json_value(data_block, id_key);
-                const std::string nonce = get_json_value(data_block, nonce_key);
-                if (!id.empty() && !nonce.empty()) {
-                    authz = string::join({ "?accountId=", id, "&nonce=", nonce }, "");
-                    soup::free(local_alloc);
-                    return;
+            if (data_block.find(build_label_key) != std::string_view::npos) {
+                size_t nonce_idx = (offset - region_start) + nonce_prefix.size();
+                nonce.clear();
+                while (nonce_idx < data_block.size() && data_block[nonce_idx] != ',' && data_block[nonce_idx] != '}') {
+                    if (string::isNumberChar(data_block[nonce_idx])) {
+                        nonce.push_back(data_block[nonce_idx]);
+                    }
+                    ++nonce_idx;
+                }
+
+                const size_t id_pos = data_block.find(id_prefix);
+                std::string_view id_view;
+                if (id_pos != std::string_view::npos) {
+                    const size_t id_start = id_pos + id_prefix.size();
+                    const size_t id_end = data_block.find('"', id_start);
+                    if (id_end != std::string_view::npos) {
+                        id_view = data_block.substr(id_start, id_end - id_start);
+                    }
+                }
+
+                if (!id_view.empty() && !nonce.empty()) {
+                    std::string authz;
+                    authz.reserve(11 + id_view.size() + 7 + nonce.size());
+                    authz.append("?accountId=");
+                    authz.append(id_view);
+                    authz.append("&nonce=");
+                    authz.append(nonce);
+
+                    if (local_alloc) {
+                        soup::free(local_alloc);
+                    }
+                    const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - start
+                    ).count();
+                    std::cout << "Authz found (" << elapsed_ms << "ms.)" << std::endl;
+                    return authz;
                 }
             }
 
-            search_pos = offset + nonce_key.size();
+            offset = data.find(nonce_prefix, offset + nonce_prefix.size());
         }
+    }
 
+    if (local_alloc) {
         soup::free(local_alloc);
     }
+    const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - start
+    ).count();
+    std::cout << "Authz not found (" << elapsed_ms << "ms.)" << std::endl;
+    return {};
 }
 
-static void legacyAuthzScan(const ProcessHandle& mod, std::string& authz) {
-    authz.clear();
+[[nodiscard]] std::string legacyAuthzScan(const ProcessHandle& mod) {
+    const auto start = std::chrono::steady_clock::now();
 
     std::unordered_map<std::string, int> candidates{};
+    candidates.reserve(16);
     const auto pattern = Pattern("3F 61 63 63 6F 75 6E 74 49 64 3D"); // ?accountId=
+
     for (const auto& ai : mod.getAllocations()) {
+        if (ai.range.size == 0 || ai.range.size > max_alloc_scan_size || (ai.allowed_access & memGuard::ACC_READ) == 0) {
+            continue;
+        }
         if (auto res = mod.externalScan(ai.range, pattern)) {
             res = res.add(11);
 
@@ -121,34 +148,79 @@ static void legacyAuthzScan(const ProcessHandle& mod, std::string& authz) {
 
             res = res.add(7); // &nonce=
 
-            std::string candidate = "?accountId=" + std::string(accountId, 24) + "&nonce=";
-            char c;
-            do {
-                c = mod.externalRead<char>(res);
-                res = res.add(1);
-            } while (string::isNumberChar(c) && (candidate.push_back(c), true));
+            char nonce_buf[32];
+            const size_t nonce_read = mod.externalRead(res, nonce_buf, sizeof(nonce_buf));
+
+            std::string candidate;
+            candidate.reserve(11 + 24 + 7 + nonce_read);
+            candidate.append("?accountId=");
+            candidate.append(accountId, 24);
+            candidate.append("&nonce=");
+
+            bool hit_non_digit = false;
+            for (size_t i = 0; i < nonce_read; ++i) {
+                if (!string::isNumberChar(nonce_buf[i])) {
+                    hit_non_digit = true;
+                    break;
+                }
+                candidate.push_back(nonce_buf[i]);
+            }
+
+            if (!hit_non_digit && nonce_read == sizeof(nonce_buf)) {
+                auto extra_pos = res.add(sizeof(nonce_buf));
+                while (true) {
+                    const char c = mod.externalRead<char>(extra_pos);
+                    if (!string::isNumberChar(c)) {
+                        break;
+                    }
+                    candidate.push_back(c);
+                    extra_pos = extra_pos.add(1);
+                }
+            }
 
             if (auto e = candidates.find(candidate); e != candidates.end()) {
                 if (++e->second == 3) {
-                    authz = std::move(candidate);
-                    return;
+                    const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - start
+                    ).count();
+                    std::cout << "Authz found (" << elapsed_ms << "ms.)" << std::endl;
+                    return candidate;
                 }
             } else {
-                candidates.emplace(candidate, 1);
+                candidates.emplace(std::move(candidate), 1);
             }
         }
     }
+
+    const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - start
+    ).count();
+    std::cout << "Authz not found (" << elapsed_ms << "ms.)" << std::endl;
+    return {};
 }
 
-void pauseConsole() {
+int pauseAndExit(int code, const char* msg = nullptr) {
+    if (msg) {
+        std::cout << msg << std::endl;
+    }
     std::cout << std::endl;
     std::cout << "Press Enter to continue..." << std::endl;
     std::cin.get();
+    return code;
 }
 
 bool saveFile(const std::string& file_name, const std::string& data) {
     try {
-        string::toFile(file_name, data);
+        std::ofstream ofs(file_name, std::ios::binary);
+        if (!ofs) {
+            std::cerr << "Error: Could not save " << file_name << std::endl;
+            return false;
+        }
+        ofs.write(data.data(), static_cast<std::streamsize>(data.size()));
+        if (!ofs.good()) {
+            std::cerr << "Error: Could not save " << file_name << std::endl;
+            return false;
+        }
         std::cout << "Saved " << file_name << " to working directory." << std::endl;
         return true;
     } catch (const std::exception& e) {
@@ -158,32 +230,27 @@ bool saveFile(const std::string& file_name, const std::string& data) {
 }
 
 int main() {
+    const auto program_start = std::chrono::steady_clock::now();
+
     auto proc = Process::get("Warframe.x64.exe");
     if (!proc) {
-        std::cout << "Warframe process not found" << std::endl;
-        pauseConsole();
-        return 1;
+        return pauseAndExit(1, "Warframe process not found");
     }
 
     auto mod = proc->open();
     SOUP_IF_UNLIKELY (!mod) {
-        std::cout << "Failed to open process." << std::endl;
-        pauseConsole();
-        return 2;
+        return pauseAndExit(2, "Failed to open process.");
     }
 
-    std::string authz;
-    newAuthzScan(*mod, authz);
+    std::string authz = newAuthzScan(*mod);
 
     SOUP_IF_UNLIKELY (authz.empty()) {
         std::cout << "Failed to get Authz from new scan. Trying legacy scan." << std::endl;
-        legacyAuthzScan(*mod, authz);
+        authz = legacyAuthzScan(*mod);
     }
 
     SOUP_IF_UNLIKELY (authz.empty()) {
-        std::cout << "Failed to find authz." << std::endl;
-        pauseConsole();
-        return 3;
+        return pauseAndExit(3, "Failed to find authz with legacy scan. Exiting...");
     }
 
     std::cout << authz << std::endl;
@@ -192,7 +259,7 @@ int main() {
     const std::string local_api = "localhost";
     const std::string inventory_endpoint = "/api/inventory.php" + authz;
     const std::string ship_endpoint = "/api/getShip.php" + authz;
-    
+
     bool try_openwf_api = false;
     bool try_download_ship = true;
     std::string inventory;
@@ -201,7 +268,7 @@ int main() {
     UniquePtr<JsonNode> inventory_jr;
     UniquePtr<JsonNode> ship_jr;
     Optional<soup::HttpResponse> res;
-    
+
     std::cout << "Downloading inventory..." << std::endl;
     hr = HttpRequest(wf_api, inventory_endpoint);
     res = hr.execute();
@@ -218,7 +285,7 @@ int main() {
         } else {
             inventory_jr = std::move(wf_inventory_jr);
         }
-        
+
         SOUP_IF_LIKELY (try_download_ship && !try_openwf_api) {
             std::cout << "Downloading ship..." << std::endl;
             hr = HttpRequest(wf_api, ship_endpoint);
@@ -237,7 +304,6 @@ int main() {
                 }
             }
         }
-
     }
 
     SOUP_IF_UNLIKELY (try_openwf_api) {
@@ -248,19 +314,15 @@ int main() {
         res = hr.execute();
 
         SOUP_IF_UNLIKELY (!res) {
-            std::cout << "Request to OpenWF server failed." << std::endl;
-            pauseConsole();
-            return 5;
+            return pauseAndExit(5, "Request to OpenWF server failed.");
         }
 
         inventory = std::move(res->body);
         auto owf_inventory_jr = json::decode(inventory);
         SOUP_IF_UNLIKELY (!owf_inventory_jr) {
-            std::cout << "Received an invalid response from OpenWF server." << std::endl;
-            pauseConsole();
-            return 6;
+            return pauseAndExit(6, "Received an invalid response from OpenWF server.");
         }
-        
+
         inventory_jr = std::move(owf_inventory_jr);
 
         std::cout << "Downloading ship from OpenWF api..." << std::endl;
@@ -268,18 +330,14 @@ int main() {
         hr.use_tls = false;
         res = hr.execute();
         SOUP_IF_UNLIKELY (!res) {
-            std::cout << "Request to OpenWF server failed." << std::endl;
-            pauseConsole();
-            return 7;
+            return pauseAndExit(7, "Request to OpenWF server failed.");
         }
 
         ship = std::move(res->body);
 
         auto local_ship_jr = json::decode(ship);
         SOUP_IF_UNLIKELY (!local_ship_jr) {
-            std::cout << "Received an invalid response from OpenWF server." << std::endl;
-            pauseConsole();
-            return 8;
+            return pauseAndExit(8, "Received an invalid response from OpenWF server.");
         }
         ship_jr = std::move(local_ship_jr);
     }
@@ -300,6 +358,11 @@ int main() {
     );
 
     saveFile(aleca_inventory_file, inventory);
-    pauseConsole();
-    return 0;
+
+    const auto total_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - program_start
+    ).count();
+    std::cout << "Done in (" << total_ms << "ms.)" << std::endl;
+
+    return pauseAndExit(0);
 }

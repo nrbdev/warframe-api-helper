@@ -1,3 +1,4 @@
 name warframe-data-downloader
 +main.cpp
 require Soup/soup
+arg -O3
